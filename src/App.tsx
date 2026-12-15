@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowDown, ArrowRight, BookOpen, Bookmark, Check, ChevronDown,
+  ArrowDown, ArrowRight, Bell, BellOff, BookOpen, Bookmark, Check, ChevronDown,
   ChevronLeft, ChevronRight, Clock3, Download, Flame, Heart, Leaf, Library,
   Menu, Pause, Play, Plus, Search, Share2, Smartphone, Sparkles, Volume2, X,
 } from "lucide-react";
@@ -20,7 +20,17 @@ type InstallPromptEvent = Event & {
 
 const storageKey = "verse-personal-data";
 const readingSettingsKey = "verse-reading-settings";
+const reminderSettingsKey = "verse-reading-reminders";
 const books = [...testamentBooks["Old Testament"], ...testamentBooks["New Testament"]];
+
+function readReminderSettings() {
+  try {
+    return localStorage.getItem(reminderSettingsKey) === "enabled";
+  } catch {
+    console.error("Could not read VERSE reminder settings from local storage.");
+    return false;
+  }
+}
 
 function readReadingSettings(): { style: ReadingStyle; fontSize: number } {
   try {
@@ -190,7 +200,8 @@ function getReference(passage: Passage, verses?: Verse[]) {
 }
 
 function App() {
-  const [page, setPage] = useState<Page>("home");
+  const [page, setPage] = useState<Page>(() =>
+    new URLSearchParams(window.location.search).get("page") === "reader" ? "reader" : "home");
   const [data, setData] = useState<StoredData>(readStorage);
   const [passage, setPassage] = useState<Passage>(fallbackPassages[0]);
   const [selectedVerses, setSelectedVerses] = useState<number[]>([]);
@@ -211,6 +222,7 @@ function App() {
   const [notice, setNotice] = useState("");
   const [installHint, setInstallHint] = useState("");
   const [installPrompt, setInstallPrompt] = useState<InstallPromptEvent | null>(null);
+  const [remindersEnabled, setRemindersEnabled] = useState(readReminderSettings);
 
   useEffect(() => {
     try {
@@ -227,6 +239,58 @@ function App() {
       setError("Your browser could not save your reading preferences.");
     }
   }, [readingSettings]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(reminderSettingsKey, remindersEnabled ? "enabled" : "disabled");
+    } catch {
+      setError("Your browser could not save your reminder preference.");
+    }
+  }, [remindersEnabled]);
+
+  useEffect(() => {
+    if (!remindersEnabled) return;
+    let timer = 0;
+    const scheduleReminder = () => {
+      const delay = 60 * 60 * 1000 + Math.random() * 60 * 60 * 1000;
+      timer = window.setTimeout(async () => {
+        try {
+          const options = {
+            body: "Take a quiet moment with Scripture. 📖",
+            icon: `${import.meta.env.BASE_URL}icons/icon-192.png`,
+            badge: `${import.meta.env.BASE_URL}icons/icon-192.png`,
+            data: { url: new URL("?page=reader", window.location.href).href },
+            actions: [{ action: "open", title: "Open VERSE" }],
+          };
+          const registration = await navigator.serviceWorker?.getRegistration();
+          if (registration) {
+            await registration.showNotification("A little moment with VERSE", options);
+          } else if ("Notification" in window) {
+            const notification = new Notification("A little moment with VERSE", options);
+            notification.onclick = () => {
+              window.focus();
+              navigate("reader");
+              notification.close();
+            };
+          }
+        } catch (caught) {
+          console.error("Could not show a VERSE reading reminder.", caught);
+          setError("A VERSE reminder could not be shown. Check your browser's notification settings.");
+        }
+        scheduleReminder();
+      }, delay);
+    };
+    scheduleReminder();
+    return () => window.clearTimeout(timer);
+  }, [remindersEnabled]);
+
+  useEffect(() => {
+    const handleServiceWorkerMessage = (event: MessageEvent) => {
+      if (event.data?.type === "OPEN_READER") navigate("reader");
+    };
+    navigator.serviceWorker?.addEventListener("message", handleServiceWorkerMessage);
+    return () => navigator.serviceWorker?.removeEventListener("message", handleServiceWorkerMessage);
+  }, []);
 
   useEffect(() => {
     const handleInstallAvailable = (event: Event) => {
@@ -281,6 +345,29 @@ function App() {
     }
   };
 
+  const toggleReminders = async () => {
+    if (remindersEnabled) {
+      setRemindersEnabled(false);
+      setNotice("Reading reminders are off.");
+      return;
+    }
+    if (!("Notification" in window)) {
+      setError("This browser does not support device notifications.");
+      return;
+    }
+    try {
+      const permission = await Notification.requestPermission();
+      if (permission !== "granted") {
+        setError("Allow notifications in your browser settings to turn on reading reminders.");
+        return;
+      }
+      setRemindersEnabled(true);
+      setNotice("Gentle reminders are on while VERSE is open. 📖");
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Reading reminders could not be enabled.");
+    }
+  };
+
   const shareAsImage = async (reference: string, sections: ShareSection[]) => {
     setError("");
     setNotice("");
@@ -293,6 +380,10 @@ function App() {
   };
 
   const loadPassage = async (reference: string, version = translation) => {
+    if (version === "NLT") {
+      setError("");
+      return;
+    }
     setLoading(true);
     setError("");
     setSelectedVerses([]);
@@ -474,7 +565,7 @@ function App() {
     <div className="app-shell">
       <aside className={`sidebar ${mobileNavOpen ? "sidebar-open" : ""}`}>
         <button className="brand" onClick={() => navigate("home")} aria-label="VERSE home">
-          <span className="brand-mark">v.</span>
+          <span className="brand-mark"><img src={`${import.meta.env.BASE_URL}icons/icon-192.png`} alt="" /></span>
           <span>VERSE<span className="brand-period">.</span></span>
         </button>
         <p className="side-label">YOUR SPACE</p>
@@ -499,6 +590,10 @@ function App() {
           </button>
           <div className="breadcrumb"><span>VERSE</span><span className="crumb-slash">/</span><span>{pageTitle(page)}</span></div>
           <div className="topbar-right">
+            <button className={`reminder-button ${remindersEnabled ? "reminders-on" : ""}`} onClick={() => void toggleReminders()} aria-label={remindersEnabled ? "Turn reading reminders off" : "Turn reading reminders on"} aria-pressed={remindersEnabled}>
+              {remindersEnabled ? <Bell size={15} /> : <BellOff size={15} />}
+              {remindersEnabled ? "Reminders on" : "Reminders"}
+            </button>
             <button className="install-button" onClick={() => void installApp()}><Smartphone size={15} />Install app</button>
             <span className="date-label">{new Intl.DateTimeFormat("en", { weekday: "short", month: "short", day: "numeric" }).format(new Date())}</span>
             <span className="avatar">Y</span>
@@ -522,7 +617,7 @@ function App() {
         {page === "reader" && (
           <ReaderPage
             passage={passage} book={book} setBook={setBook} chapter={chapter} setChapter={setChapter}
-            translation={translation} setTranslation={(version) => { setTranslation(version); void loadPassage(passage.reference, version); }}
+            translation={translation} setTranslation={(version) => { setTranslation(version); if (version !== "NLT") void loadPassage(passage.reference, version); }}
             loading={loading} selectedVerses={selectedVerses} setSelectedVerses={setSelectedVerses}
             readingStyle={readingSettings.style} fontSize={readingSettings.fontSize}
             onReadingStyleChange={(style) => setReadingSettings((current) => ({ ...current, style }))}
@@ -537,6 +632,13 @@ function App() {
               }]);
             }}
             onLoad={() => {
+              if (translation === "NLT") {
+                const url = new URL("https://www.biblegateway.com/passage/");
+                url.searchParams.set("search", `${book} ${chapter}`);
+                url.searchParams.set("version", "NLT");
+                window.open(url.href, "_blank", "noopener,noreferrer");
+                return;
+              }
               const max = chapterCounts[book] ?? 1;
               const nextChapter = Math.min(max, Math.max(1, Number(chapter) || 1));
               setChapter(String(nextChapter));
@@ -641,7 +743,7 @@ function HomePage(props: {
         <div className="welcome-mark"><span>“</span><p>Be still, and know<br />that I am God.</p><small>PSALM 46:10</small></div>
       </section>
       <section className="daily-verse">
-        <div className="daily-heading"><span className="verse-number">01</span><span className="eyebrow">A THOUGHT FOR TODAY</span><span className="thin-rule" /></div>
+        <div className="daily-heading"><span className="verse-number">01</span><span className="eyebrow">📖 A THOUGHT FOR TODAY</span><span className="thin-rule" /></div>
         <div className="daily-body"><blockquote>“He restoreth my soul: he leadeth me in the paths of righteousness for his name's sake.”</blockquote><div className="daily-meta"><span>Psalm 23:3 <span className="meta-divider">·</span> KJV</span><button className="text-button" onClick={() => onRead("Psalm 23")}>Read the chapter <ArrowRight size={14} /></button></div></div>
       </section>
       <section className="explore-section">
@@ -827,9 +929,24 @@ function ReaderPage(props: {
       <div className="reader-controls">
         <label><span>BOOK</span><div className="select-wrap"><select value={book} onChange={(event) => { setBook(event.target.value); setChapter("1"); }}><optgroup label="Old Testament">{testamentBooks["Old Testament"].map((item) => <option key={item}>{item}</option>)}</optgroup><optgroup label="New Testament">{testamentBooks["New Testament"].map((item) => <option key={item}>{item}</option>)}</optgroup></select><ChevronDown size={14} /></div></label>
         <label><span>CHAPTER</span><div className="chapter-control"><button aria-label="Previous chapter" onClick={() => onNavigateChapter(-1)}><ChevronLeft size={15} /></button><input type="number" min="1" max={chapterCounts[book] ?? 1} value={chapter} onChange={(event) => setChapter(event.target.value)} onBlur={() => { const max = chapterCounts[book] ?? 1; const next = Math.min(max, Math.max(1, Number(chapter) || 1)); setChapter(String(next)); }} /><button aria-label="Next chapter" onClick={() => onNavigateChapter(1)}><ChevronRight size={15} /></button></div></label>
-        <label><span>TRANSLATION</span><div className="select-wrap"><select value={translation} onChange={(event) => setTranslation(event.target.value)}><option value="KJV">King James Version</option><option value="WEB">World English Bible</option></select><ChevronDown size={14} /></div></label>
-        <button className="button button-dark reader-load" onClick={onLoad} disabled={loading}>{loading ? "Loading..." : "Open chapter"}<ArrowRight size={15} /></button>
+        <label><span>TRANSLATION</span><div className="select-wrap"><select value={translation} onChange={(event) => setTranslation(event.target.value)}><option value="KJV">King James Version</option><option value="WEB">World English Bible</option><option value="NLT">New Living Translation</option></select><ChevronDown size={14} /></div></label>
+        <button className="button button-dark reader-load" onClick={onLoad} disabled={loading}>{loading ? "Loading..." : translation === "NLT" ? "Open NLT chapter" : "Open chapter"}<ArrowRight size={15} /></button>
       </div>
+      {translation === "NLT" ? (
+        <>
+          <section className="translation-note">
+            <span className="translation-note-icon">📖</span>
+            <div><h2>New Living Translation</h2><p>Reading this chapter from BibleGateway, the NLT’s authorized source.</p></div>
+          </section>
+          <div className="nlt-frame">
+            <iframe
+              title={`${book} ${chapter} in the New Living Translation`}
+              src={`https://www.biblegateway.com/passage/?search=${encodeURIComponent(`${book} ${chapter}`)}&version=NLT`}
+              referrerPolicy="strict-origin-when-cross-origin"
+            />
+          </div>
+        </>
+      ) : <>
       <div className="reading-tools" aria-label="Reading preferences">
         <label className="reading-style-control"><span>READING STYLE</span><select value={readingStyle} onChange={(event) => { const style = event.target.value; onReadingStyleChange(style === "bionic" || style === "beeline" ? style : "standard"); }}><option value="standard">Standard</option><option value="bionic">Bionic-style bolding</option><option value="beeline">BeeLine-style color</option></select></label>
         <label className="font-size-control"><span>TEXT SIZE <strong>{fontSize}px</strong></span><input aria-label="Scripture text size" type="range" min="18" max="32" step="1" value={fontSize} onChange={(event) => onFontSizeChange(Number(event.target.value))} /></label>
@@ -861,6 +978,7 @@ function ReaderPage(props: {
         {!loading && <div className="reader-endnote"><span>—</span><p>Take what you need from this reading.</p><span>—</span></div>}
       </article>
       <div className="reader-footer"><span>{selectedVerses.length ? `${selectedVerses.length} verse${selectedVerses.length === 1 ? "" : "s"} selected` : "Select a verse to keep it close or reflect on it."}</span><div><button className="button button-outline chapter-nav-button" onClick={() => onNavigateChapter(-1)} disabled={loading}><ChevronLeft size={15} />Previous chapter</button><button className="button button-outline" onClick={onSave} disabled={!selectedVerses.length}>{bookmarked ? <Check size={15} /> : <Bookmark size={15} />}{bookmarked ? "Passage saved" : "Save selection"}</button><button className="button button-dark" onClick={onJournal}><Plus size={15} />Write a reflection</button><button className="button button-outline chapter-nav-button" onClick={() => onNavigateChapter(1)} disabled={loading}>Next chapter<ChevronRight size={15} /></button></div></div>
+      </>}
     </div>
   );
 }

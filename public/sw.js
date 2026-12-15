@@ -33,6 +33,23 @@ self.addEventListener("activate", (event) => {
   );
 });
 
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  if (event.action && event.action !== "open") return;
+  const targetUrl = event.notification.data?.url ?? APP_ROOT;
+  event.waitUntil((async () => {
+    const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    for (const client of windows) {
+      if (client.url.startsWith(APP_ROOT) && "focus" in client) {
+        client.postMessage({ type: "OPEN_READER" });
+        await client.focus();
+        return;
+      }
+    }
+    await self.clients.openWindow(targetUrl);
+  })());
+});
+
 self.addEventListener("fetch", (event) => {
   const request = event.request;
   const url = new URL(request.url);
