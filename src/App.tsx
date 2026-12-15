@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   ArrowDown, ArrowRight, BookOpen, Bookmark, Check, ChevronDown,
-  ChevronLeft, ChevronRight, Clock3, Heart, Leaf, Library, Menu, Plus,
-  Search, Sparkles, X,
+  ChevronLeft, ChevronRight, Clock3, Heart, Leaf, Library, Menu, Pause,
+  Play, Plus, Search, Sparkles, Volume2, X,
 } from "lucide-react";
 import {
   chapterCounts, fallbackPassages, recommendPassage, testamentBooks,
@@ -11,9 +11,29 @@ import {
 
 type Page = "home" | "reader" | "journal" | "saved" | "timeline";
 type StoredData = { journal: JournalEntry[]; saved: SavedPassage[] };
+type ReadingStyle = "standard" | "bionic" | "beeline";
 
 const storageKey = "verse-personal-data";
+const readingSettingsKey = "verse-reading-settings";
 const books = [...testamentBooks["Old Testament"], ...testamentBooks["New Testament"]];
+
+function readReadingSettings(): { style: ReadingStyle; fontSize: number } {
+  try {
+    const stored = localStorage.getItem(readingSettingsKey);
+    if (stored) {
+      const settings = JSON.parse(stored) as { style?: ReadingStyle; fontSize?: number };
+      return {
+        style: settings.style === "bionic" || settings.style === "beeline" ? settings.style : "standard",
+        fontSize: typeof settings.fontSize === "number" && settings.fontSize >= 18 && settings.fontSize <= 26
+          ? settings.fontSize
+          : 20,
+      };
+    }
+  } catch {
+    console.error("Could not read VERSE reading settings from local storage.");
+  }
+  return { style: "standard" as ReadingStyle, fontSize: 20 };
+}
 
 function readStorage(): StoredData {
   try {
@@ -65,6 +85,7 @@ function App() {
   const [composerOpen, setComposerOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [form, setForm] = useState({ reflection: "", learning: "", application: "", topic: "" });
+  const [readingSettings, setReadingSettings] = useState(readReadingSettings);
 
   useEffect(() => {
     try {
@@ -73,6 +94,14 @@ function App() {
       setError("Your browser could not save this update. Check available storage space.");
     }
   }, [data]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(readingSettingsKey, JSON.stringify(readingSettings));
+    } catch {
+      setError("Your browser could not save your reading preferences.");
+    }
+  }, [readingSettings]);
 
   useEffect(() => {
     if (!composerOpen) return;
@@ -318,6 +347,9 @@ function App() {
             passage={passage} book={book} setBook={setBook} chapter={chapter} setChapter={setChapter}
             translation={translation} setTranslation={(version) => { setTranslation(version); void loadPassage(passage.reference, version); }}
             loading={loading} selectedVerses={selectedVerses} setSelectedVerses={setSelectedVerses}
+            readingStyle={readingSettings.style} fontSize={readingSettings.fontSize}
+            onReadingStyleChange={(style) => setReadingSettings((current) => ({ ...current, style }))}
+            onFontSizeChange={(fontSize) => setReadingSettings((current) => ({ ...current, fontSize }))}
             onLoad={() => {
               const max = chapterCounts[book] ?? 1;
               const nextChapter = Math.min(max, Math.max(1, Number(chapter) || 1));
@@ -439,12 +471,94 @@ function ReaderPage(props: {
   passage: Passage; book: string; setBook: (book: string) => void; chapter: string;
   setChapter: (chapter: string) => void; translation: string; setTranslation: (version: string) => void;
   loading: boolean; selectedVerses: number[]; setSelectedVerses: (verses: number[]) => void;
+  readingStyle: ReadingStyle; fontSize: number;
+  onReadingStyleChange: (style: ReadingStyle) => void; onFontSizeChange: (fontSize: number) => void;
   onLoad: () => void; onNavigateChapter: (delta: number) => void; onSave: () => void;
   bookmarked: boolean; onJournal: () => void;
 }) {
-  const { passage, book, setBook, chapter, setChapter, translation, setTranslation, loading, selectedVerses, setSelectedVerses, onLoad, onNavigateChapter, onSave, bookmarked, onJournal } = props;
+  const { passage, book, setBook, chapter, setChapter, translation, setTranslation, loading, selectedVerses, setSelectedVerses, readingStyle, fontSize, onReadingStyleChange, onFontSizeChange, onLoad, onNavigateChapter, onSave, bookmarked, onJournal } = props;
+  const [rsvpActive, setRsvpActive] = useState(false);
+  const [rsvpPlaying, setRsvpPlaying] = useState(false);
+  const [rsvpSpeed, setRsvpSpeed] = useState(240);
+  const [rsvpWordIndex, setRsvpWordIndex] = useState(0);
+  const [audioPlaying, setAudioPlaying] = useState(false);
+  const [audioError, setAudioError] = useState("");
   const toggleVerse = (number: number) => setSelectedVerses(selectedVerses.includes(number) ? selectedVerses.filter((item) => item !== number) : [...selectedVerses, number].sort((a, b) => a - b));
   const ot = (testamentBooks["Old Testament"] as readonly string[]).includes(book);
+  const rsvpWords = passage.verses.flatMap((verse) => verse.text.trim().split(/\s+/));
+
+  useEffect(() => {
+    if (!rsvpActive || !rsvpPlaying) return;
+    const timer = window.setTimeout(() => {
+      if (rsvpWordIndex + 1 >= rsvpWords.length) setRsvpPlaying(false);
+      else setRsvpWordIndex((index) => index + 1);
+    }, 60000 / rsvpSpeed);
+    return () => window.clearTimeout(timer);
+  }, [rsvpActive, rsvpPlaying, rsvpSpeed, rsvpWordIndex, rsvpWords.length]);
+
+  useEffect(() => {
+    setAudioPlaying(false);
+    setAudioError("");
+    setRsvpActive(false);
+    setRsvpPlaying(false);
+    setRsvpWordIndex(0);
+    return () => window.speechSynthesis?.cancel();
+  }, [passage]);
+
+  const toggleAudio = () => {
+    if (!("speechSynthesis" in window)) {
+      setAudioError("Audio reading is not available in this browser.");
+      return;
+    }
+    setAudioError("");
+    if (audioPlaying && window.speechSynthesis.speaking) {
+      window.speechSynthesis.pause();
+      setAudioPlaying(false);
+      return;
+    }
+    if (window.speechSynthesis.paused) {
+      window.speechSynthesis.resume();
+      setAudioPlaying(true);
+      return;
+    }
+    const utterance = new SpeechSynthesisUtterance(
+      passage.verses.map((verse) => `${verse.verse}. ${verse.text}`).join(" "),
+    );
+    utterance.lang = "en";
+    utterance.onend = () => setAudioPlaying(false);
+    utterance.onerror = (event) => {
+      setAudioPlaying(false);
+      if (event.error !== "interrupted" && event.error !== "canceled") {
+        setAudioError("Audio reading stopped. Check your browser's speech settings and try again.");
+      }
+    };
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.speak(utterance);
+    setAudioPlaying(true);
+  };
+
+  const renderVerseText = (text: string) => text.split(/(\s+)/).map((part, index) => {
+    if (/^\s+$/.test(part)) return part;
+    if (readingStyle === "bionic") {
+      const match = part.match(/^([^A-Za-z0-9]*)([A-Za-z0-9]+)(.*)$/);
+      if (!match) return part;
+      const [, leading, word, trailing] = match;
+      const boldLength = Math.ceil(word.length / 2);
+      return <span key={index}>{leading}<strong>{word.slice(0, boldLength)}</strong>{word.slice(boldLength)}{trailing}</span>;
+    }
+    return part;
+  });
+  let beelineWordIndex = 0;
+  const renderPassageVerse = (verse: Verse) => {
+    if (readingStyle !== "beeline") return renderVerseText(verse.text);
+    const colors = ["#294f38", "#476b4b", "#55766c", "#4b6471"];
+    return verse.text.split(/(\s+)/).map((part, index) => {
+      if (/^\s+$/.test(part)) return part;
+      const color = colors[beelineWordIndex++ % colors.length];
+      return <span key={index} style={{ color }}>{part}</span>;
+    });
+  };
+
   return (
     <div className="page-content reader-page">
       <div className="page-intro"><p className="eyebrow">SLOW DOWN & LISTEN</p><h1>Read Scripture</h1><p>A quiet place to spend time with the text.</p></div>
@@ -454,17 +568,36 @@ function ReaderPage(props: {
         <label><span>TRANSLATION</span><div className="select-wrap"><select value={translation} onChange={(event) => setTranslation(event.target.value)}><option value="KJV">King James Version</option><option value="WEB">World English Bible</option></select><ChevronDown size={14} /></div></label>
         <button className="button button-dark reader-load" onClick={onLoad} disabled={loading}>{loading ? "Loading..." : "Open chapter"}<ArrowRight size={15} /></button>
       </div>
+      <div className="reading-tools" aria-label="Reading preferences">
+        <label className="reading-style-control"><span>READING STYLE</span><select value={readingStyle} onChange={(event) => { const style = event.target.value; onReadingStyleChange(style === "bionic" || style === "beeline" ? style : "standard"); }}><option value="standard">Standard</option><option value="bionic">Bionic-style bolding</option><option value="beeline">BeeLine-style color</option></select></label>
+        <label className="font-size-control"><span>TEXT SIZE <strong>{fontSize}px</strong></span><input aria-label="Scripture text size" type="range" min="18" max="26" step="1" value={fontSize} onChange={(event) => onFontSizeChange(Number(event.target.value))} /></label>
+        <button className={`tool-button ${rsvpActive ? "tool-selected" : ""}`} aria-pressed={rsvpActive} onClick={() => { setRsvpActive(!rsvpActive); setRsvpPlaying(!rsvpActive); setRsvpWordIndex(0); }} disabled={loading}><Play size={15} />{rsvpActive ? "Exit RSVP" : "Read one word at a time"}</button>
+        <button className="tool-button" onClick={toggleAudio} disabled={loading}><Volume2 size={16} />{audioPlaying ? "Pause audio" : window.speechSynthesis?.paused ? "Resume audio" : "Listen to chapter"}</button>
+      </div>
+      {audioError && <p className="reader-audio-error" role="status">{audioError}</p>}
       <div className="reader-toolbar"><span>{ot ? "OLD TESTAMENT" : "NEW TESTAMENT"} <span className="meta-divider">·</span> {passage.translation}</span><div><button className={`tool-button ${bookmarked ? "tool-selected" : ""}`} onClick={onSave}><Bookmark size={15} />{bookmarked ? "Saved" : "Save chapter"}</button><button className="tool-button" onClick={onJournal}><Plus size={15} />Reflect</button></div></div>
       <article className="scripture-paper">
         <div className="scripture-title"><p className="eyebrow">THE HOLY BIBLE <span className="meta-divider">·</span> {passage.translation}</p><h2>{passage.book} <span>{passage.chapter}</span></h2><div className="title-rule" /></div>
         {loading ? <div className="loading-state"><span className="loading-dot" />Opening the text...</div> : (
-          <div className="verses">
-            {passage.verses.map((verse) => <button key={verse.verse} className={`verse ${selectedVerses.includes(verse.verse) ? "verse-selected" : ""}`} onClick={() => toggleVerse(verse.verse)} aria-pressed={selectedVerses.includes(verse.verse)}><span className="verse-num">{verse.verse}</span><span>{verse.text}</span>{selectedVerses.includes(verse.verse) && <Check size={14} className="verse-check" />}</button>)}
-          </div>
+          rsvpActive
+            ? <div className="rsvp-reader">
+                <p className="eyebrow">RAPID SERIAL VISUAL PRESENTATION</p>
+                <p className="rsvp-word" aria-live="polite">{rsvpWords[rsvpWordIndex] ?? "—"}</p>
+                <p className="rsvp-progress">Word {Math.min(rsvpWordIndex + 1, rsvpWords.length)} of {rsvpWords.length}</p>
+                <div className="rsvp-controls">
+                  <button className="icon-button" aria-label="Previous word" onClick={() => { setRsvpPlaying(false); setRsvpWordIndex((index) => Math.max(0, index - 1)); }} disabled={rsvpWordIndex === 0}><ChevronLeft size={18} /></button>
+                  <button className="button button-dark" onClick={() => setRsvpPlaying(!rsvpPlaying)}>{rsvpPlaying ? <Pause size={15} /> : <Play size={15} />}{rsvpPlaying ? "Pause" : "Play"}</button>
+                  <button className="icon-button" aria-label="Next word" onClick={() => { setRsvpPlaying(false); setRsvpWordIndex((index) => Math.min(rsvpWords.length - 1, index + 1)); }} disabled={rsvpWordIndex >= rsvpWords.length - 1}><ChevronRight size={18} /></button>
+                </div>
+                <label className="rsvp-speed">Speed <input aria-label="RSVP reading speed in words per minute" type="range" min="120" max="600" step="30" value={rsvpSpeed} onChange={(event) => setRsvpSpeed(Number(event.target.value))} /><strong>{rsvpSpeed} WPM</strong></label>
+              </div>
+            : <div className="verses" style={{ fontSize: `${fontSize}px` }}>
+                {passage.verses.map((verse) => <button key={verse.verse} className={`verse ${selectedVerses.includes(verse.verse) ? "verse-selected" : ""}`} onClick={() => toggleVerse(verse.verse)} aria-pressed={selectedVerses.includes(verse.verse)}><span className="verse-num">{verse.verse}</span><span>{renderPassageVerse(verse)}</span>{selectedVerses.includes(verse.verse) && <Check size={14} className="verse-check" />}</button>)}
+              </div>
         )}
         {!loading && <div className="reader-endnote"><span>—</span><p>Take what you need from this reading.</p><span>—</span></div>}
       </article>
-      <div className="reader-footer"><span>{selectedVerses.length ? `${selectedVerses.length} verse${selectedVerses.length === 1 ? "" : "s"} selected` : "Select a verse to keep it close or reflect on it."}</span><div><button className="button button-outline" onClick={onSave} disabled={!selectedVerses.length}>{bookmarked ? <Check size={15} /> : <Bookmark size={15} />}{bookmarked ? "Passage saved" : "Save selection"}</button><button className="button button-dark" onClick={onJournal}><Plus size={15} />Write a reflection</button></div></div>
+      <div className="reader-footer"><span>{selectedVerses.length ? `${selectedVerses.length} verse${selectedVerses.length === 1 ? "" : "s"} selected` : "Select a verse to keep it close or reflect on it."}</span><div><button className="button button-outline chapter-nav-button" onClick={() => onNavigateChapter(-1)} disabled={loading}><ChevronLeft size={15} />Previous chapter</button><button className="button button-outline" onClick={onSave} disabled={!selectedVerses.length}>{bookmarked ? <Check size={15} /> : <Bookmark size={15} />}{bookmarked ? "Passage saved" : "Save selection"}</button><button className="button button-dark" onClick={onJournal}><Plus size={15} />Write a reflection</button><button className="button button-outline chapter-nav-button" onClick={() => onNavigateChapter(1)} disabled={loading}>Next chapter<ChevronRight size={15} /></button></div></div>
     </div>
   );
 }
