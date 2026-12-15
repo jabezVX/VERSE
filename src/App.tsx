@@ -542,10 +542,11 @@ function App() {
               setChapter(String(nextChapter));
               void loadPassage(`${book} ${nextChapter}`);
             }}
-            onNavigateChapter={(delta) => {
-              const currentChapter = Math.max(1, Number(chapter) || 1);
-              const bookIndex = (books as readonly string[]).indexOf(book);
-              let nextBook: string = book;
+            onNavigateChapter={(delta, fromPassage) => {
+              const currentBook = fromPassage?.book ?? book;
+              const currentChapter = Math.max(1, fromPassage?.chapter ?? (Number(chapter) || 1));
+              const bookIndex = (books as readonly string[]).indexOf(currentBook);
+              let nextBook: string = currentBook;
               let nextChapter = currentChapter + delta;
               if (nextChapter < 1) {
                 if (bookIndex > 0) {
@@ -554,12 +555,12 @@ function App() {
                 } else {
                   nextChapter = 1;
                 }
-              } else if (nextChapter > (chapterCounts[book] ?? 1)) {
+              } else if (nextChapter > (chapterCounts[currentBook] ?? 1)) {
                 if (bookIndex < books.length - 1) {
                   nextBook = books[bookIndex + 1];
                   nextChapter = 1;
                 } else {
-                  nextChapter = chapterCounts[book] ?? 1;
+                  nextChapter = chapterCounts[currentBook] ?? 1;
                 }
               }
               setBook(nextBook);
@@ -589,6 +590,14 @@ function App() {
         {page === "timeline" && <TimelinePage entries={data.journal} onEdit={openComposer} />}
       </main>
 
+      <nav className="mobile-bottom-nav" aria-label="Main navigation">
+        <NavButton icon={<Leaf size={18} />} label="Today" active={page === "home"} onClick={() => navigate("home")} />
+        <NavButton icon={<BookOpen size={18} />} label="Read" active={page === "reader"} onClick={() => navigate("reader")} />
+        <NavButton icon={<Library size={18} />} label="Journal" active={page === "journal"} onClick={() => navigate("journal")} />
+        <NavButton icon={<Bookmark size={18} />} label="Saved" active={page === "saved"} onClick={() => navigate("saved")} />
+        <NavButton icon={<Clock3 size={18} />} label="Timeline" active={page === "timeline"} onClick={() => navigate("timeline")} />
+      </nav>
+
       {composerOpen && (
         <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setComposerOpen(false); }}>
           <section className="journal-modal" role="dialog" aria-modal="true" aria-labelledby="modal-heading">
@@ -615,7 +624,7 @@ function pageTitle(page: Page) {
 }
 
 function NavButton({ icon, label, active, count, onClick }: { icon: React.ReactNode; label: string; active: boolean; count?: number; onClick: () => void }) {
-  return <button className={`nav-item ${active ? "nav-active" : ""}`} onClick={onClick}>{icon}<span>{label}</span>{count ? <span className="nav-count">{count}</span> : null}</button>;
+  return <button className={`nav-item ${active ? "nav-active" : ""}`} aria-current={active ? "page" : undefined} onClick={onClick}>{icon}<span>{label}</span>{count ? <span className="nav-count">{count}</span> : null}</button>;
 }
 
 function HomePage(props: {
@@ -666,7 +675,7 @@ function ReaderPage(props: {
   readingStyle: ReadingStyle; fontSize: number;
   onReadingStyleChange: (style: ReadingStyle) => void; onFontSizeChange: (fontSize: number) => void;
   onShare: () => void;
-  onLoad: () => void; onNavigateChapter: (delta: number) => void; onSave: () => void;
+  onLoad: () => void; onNavigateChapter: (delta: number, fromPassage?: Passage) => void; onSave: () => void;
   bookmarked: boolean; onJournal: () => void;
 }) {
   const { passage, book, setBook, chapter, setChapter, translation, setTranslation, loading, selectedVerses, setSelectedVerses, readingStyle, fontSize, onReadingStyleChange, onFontSizeChange, onShare, onLoad, onNavigateChapter, onSave, bookmarked, onJournal } = props;
@@ -676,7 +685,11 @@ function ReaderPage(props: {
   const [rsvpWordIndex, setRsvpWordIndex] = useState(0);
   const [audioPlaying, setAudioPlaying] = useState(false);
   const [audioError, setAudioError] = useState("");
+  const [autoContinue, setAutoContinue] = useState(true);
+  const [pendingAutoReference, setPendingAutoReference] = useState("");
   const audioSessionRef = useRef(0);
+  const autoContinueRef = useRef(autoContinue);
+  autoContinueRef.current = autoContinue;
   const toggleVerse = (number: number) => setSelectedVerses(selectedVerses.includes(number) ? selectedVerses.filter((item) => item !== number) : [...selectedVerses, number].sort((a, b) => a - b));
   const ot = (testamentBooks["Old Testament"] as readonly string[]).includes(book);
   const rsvpWords = passage.verses.flatMap((verse) => verse.text.trim().split(/\s+/));
@@ -690,20 +703,6 @@ function ReaderPage(props: {
     return () => window.clearTimeout(timer);
   }, [rsvpActive, rsvpPlaying, rsvpSpeed, rsvpWordIndex, rsvpWords.length]);
 
-  useEffect(() => {
-    audioSessionRef.current += 1;
-    window.speechSynthesis?.cancel();
-    setAudioPlaying(false);
-    setAudioError("");
-    setRsvpActive(false);
-    setRsvpPlaying(false);
-    setRsvpWordIndex(0);
-    return () => {
-      audioSessionRef.current += 1;
-      window.speechSynthesis?.cancel();
-    };
-  }, [passage]);
-
   const speakVerse = (index: number, session: number) => {
     if (session !== audioSessionRef.current) return;
     const verse = passage.verses[index];
@@ -711,13 +710,30 @@ function ReaderPage(props: {
       setAudioPlaying(false);
       return;
     }
-    const utterance = new SpeechSynthesisUtterance(`${verse.verse}. ${verse.text}`);
+    const utterance = new SpeechSynthesisUtterance(verse.text);
     utterance.lang = "en";
     utterance.onstart = () => {
       if (session === audioSessionRef.current) setAudioPlaying(true);
     };
     utterance.onend = () => {
-      if (session === audioSessionRef.current) speakVerse(index + 1, session);
+      if (session !== audioSessionRef.current) return;
+      if (index + 1 < passage.verses.length) {
+        speakVerse(index + 1, session);
+        return;
+      }
+      const currentBookIndex = (books as readonly string[]).indexOf(passage.book);
+      const currentBookLastChapter = chapterCounts[passage.book] ?? 1;
+      const nextReference = passage.chapter < currentBookLastChapter
+        ? `${passage.book} ${passage.chapter + 1}`
+        : currentBookIndex < books.length - 1
+          ? `${books[currentBookIndex + 1]} 1`
+          : "";
+      if (autoContinueRef.current && nextReference) {
+        setPendingAutoReference(nextReference);
+        onNavigateChapter(1, passage);
+      } else {
+        setAudioPlaying(false);
+      }
     };
     utterance.onerror = (event) => {
       if (session !== audioSessionRef.current || event.error === "interrupted" || event.error === "canceled") return;
@@ -727,7 +743,42 @@ function ReaderPage(props: {
     window.speechSynthesis.speak(utterance);
   };
 
+  useEffect(() => {
+    audioSessionRef.current += 1;
+    window.speechSynthesis?.cancel();
+    setAudioError("");
+    setRsvpActive(false);
+    setRsvpPlaying(false);
+    setRsvpWordIndex(0);
+    if (!pendingAutoReference) setAudioPlaying(false);
+    return () => {
+      audioSessionRef.current += 1;
+      window.speechSynthesis?.cancel();
+    };
+  }, [passage]);
+
+  useEffect(() => {
+    if (!pendingAutoReference || loading) return;
+    if (`${passage.book} ${passage.chapter}` !== pendingAutoReference) {
+      setPendingAutoReference("");
+      setAudioPlaying(false);
+      return;
+    }
+    setPendingAutoReference("");
+    const session = ++audioSessionRef.current;
+    setAudioError("");
+    setAudioPlaying(true);
+    speakVerse(0, session);
+  }, [pendingAutoReference, loading, passage]);
+
   const toggleAudio = () => {
+    if (pendingAutoReference && loading) {
+      setPendingAutoReference("");
+      setAudioPlaying(false);
+      window.speechSynthesis?.cancel();
+      return;
+    }
+    if (loading) return;
     if (!("speechSynthesis" in window) || typeof SpeechSynthesisUtterance === "undefined") {
       setAudioError("Audio reading is not supported in this browser. Try a current version of Chrome, Safari, or Edge.");
       return;
@@ -783,7 +834,8 @@ function ReaderPage(props: {
         <label className="reading-style-control"><span>READING STYLE</span><select value={readingStyle} onChange={(event) => { const style = event.target.value; onReadingStyleChange(style === "bionic" || style === "beeline" ? style : "standard"); }}><option value="standard">Standard</option><option value="bionic">Bionic-style bolding</option><option value="beeline">BeeLine-style color</option></select></label>
         <label className="font-size-control"><span>TEXT SIZE <strong>{fontSize}px</strong></span><input aria-label="Scripture text size" type="range" min="18" max="32" step="1" value={fontSize} onChange={(event) => onFontSizeChange(Number(event.target.value))} /></label>
         <button className={`tool-button ${rsvpActive ? "tool-selected" : ""}`} aria-pressed={rsvpActive} onClick={() => { setRsvpActive(!rsvpActive); setRsvpPlaying(!rsvpActive); setRsvpWordIndex(0); }} disabled={loading}><Play size={15} />{rsvpActive ? "Exit RSVP" : "Read one word at a time"}</button>
-        <button className="tool-button" onClick={toggleAudio} aria-pressed={audioPlaying} disabled={loading}><Volume2 size={16} />{audioPlaying ? "Pause audio" : window.speechSynthesis?.paused ? "Resume audio" : "Listen to chapter"}</button>
+        <label className="auto-continue-control"><input type="checkbox" checked={autoContinue} onChange={(event) => { setAutoContinue(event.target.checked); if (!event.target.checked && pendingAutoReference) { setPendingAutoReference(""); setAudioPlaying(false); } }} /><span>Auto-play next chapter</span></label>
+        <button className="tool-button" onClick={toggleAudio} aria-pressed={audioPlaying} disabled={loading && !pendingAutoReference}><Volume2 size={16} />{pendingAutoReference && loading ? "Cancel next chapter" : audioPlaying ? "Pause audio" : window.speechSynthesis?.paused ? "Resume audio" : "Listen to chapter"}</button>
       </div>
       {(audioError || audioPlaying) && <p className={`reader-audio-status ${audioError ? "reader-audio-error" : ""}`} role="status">{audioError || "Reading this chapter aloud…"}</p>}
       <div className="reader-toolbar"><span>{ot ? "OLD TESTAMENT" : "NEW TESTAMENT"} <span className="meta-divider">·</span> {passage.translation}</span><div><button className={`tool-button ${bookmarked ? "tool-selected" : ""}`} onClick={onSave}><Bookmark size={15} />{bookmarked ? "Saved" : "Save chapter"}</button><button className="tool-button" onClick={onJournal}><Plus size={15} />Reflect</button><button className="tool-button" onClick={onShare} disabled={loading}><Share2 size={15} />{selectedVerses.length ? "Share selection" : "Share chapter"}</button></div></div>
