@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown, ArrowRight, BookOpen, Bookmark, Check, ChevronDown,
-  ChevronLeft, ChevronRight, Clock3, Heart, Leaf, Library, Menu, Pause,
-  Play, Plus, Search, Sparkles, Volume2, X,
+  ChevronLeft, ChevronRight, Clock3, Download, Flame, Heart, Leaf, Library,
+  Menu, Pause, Play, Plus, Search, Share2, Smartphone, Sparkles, Volume2, X,
 } from "lucide-react";
 import {
   chapterCounts, fallbackPassages, recommendPassage, testamentBooks,
@@ -10,8 +10,13 @@ import {
 } from "./data";
 
 type Page = "home" | "reader" | "journal" | "saved" | "timeline";
-type StoredData = { journal: JournalEntry[]; saved: SavedPassage[] };
+type StoredData = { journal: JournalEntry[]; saved: SavedPassage[]; readingDates: string[] };
 type ReadingStyle = "standard" | "bionic" | "beeline";
+type ShareSection = { label: string; text: string };
+type InstallPromptEvent = Event & {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: "accepted" | "dismissed"; platform: string }>;
+};
 
 const storageKey = "verse-personal-data";
 const readingSettingsKey = "verse-reading-settings";
@@ -24,15 +29,15 @@ function readReadingSettings(): { style: ReadingStyle; fontSize: number } {
       const settings = JSON.parse(stored) as { style?: ReadingStyle; fontSize?: number };
       return {
         style: settings.style === "bionic" || settings.style === "beeline" ? settings.style : "standard",
-        fontSize: typeof settings.fontSize === "number" && settings.fontSize >= 18 && settings.fontSize <= 26
+        fontSize: typeof settings.fontSize === "number" && settings.fontSize >= 18 && settings.fontSize <= 32
           ? settings.fontSize
-          : 20,
+          : 22,
       };
     }
   } catch {
     console.error("Could not read VERSE reading settings from local storage.");
   }
-  return { style: "standard" as ReadingStyle, fontSize: 20 };
+  return { style: "standard" as ReadingStyle, fontSize: 22 };
 }
 
 function readStorage(): StoredData {
@@ -46,13 +51,130 @@ function readStorage(): StoredData {
             entry && typeof entry.id === "string" && typeof entry.reference === "string"),
           saved: parsed.saved.filter((item) =>
             item && typeof item.id === "string" && typeof item.reference === "string"),
+          readingDates: Array.isArray(parsed.readingDates)
+            ? parsed.readingDates.filter((date): date is string =>
+              typeof date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(date))
+            : [],
         };
       }
     }
   } catch {
     console.error("Could not read VERSE data from local storage.");
   }
-  return { journal: [], saved: [] };
+  return { journal: [], saved: [], readingDates: [] };
+}
+
+function localDateKey(date: Date) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function getReadingStreak(readingDates: string[], today = new Date()) {
+  const dates = new Set(readingDates);
+  const cursor = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+  if (!dates.has(localDateKey(cursor))) cursor.setDate(cursor.getDate() - 1);
+  let streak = 0;
+  while (dates.has(localDateKey(cursor))) {
+    streak += 1;
+    cursor.setDate(cursor.getDate() - 1);
+  }
+  return streak;
+}
+
+function wrapCanvasText(context: CanvasRenderingContext2D, text: string, maxWidth: number) {
+  const lines: string[] = [];
+  for (const paragraph of text.split(/\n+/)) {
+    let line = "";
+    for (const word of paragraph.trim().split(/\s+/).filter(Boolean)) {
+      const candidate = line ? `${line} ${word}` : word;
+      if (line && context.measureText(candidate).width > maxWidth) {
+        lines.push(line);
+        line = word;
+      } else {
+        line = candidate;
+      }
+    }
+    if (line) lines.push(line);
+  }
+  return lines;
+}
+
+async function downloadShareImage(reference: string, sections: ShareSection[]) {
+  const canvas = document.createElement("canvas");
+  const width = 1080;
+  const padding = 92;
+  const contentWidth = width - padding * 2;
+  canvas.width = width;
+  canvas.height = 100;
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("Your browser could not create the share image.");
+
+  context.font = "44px Georgia, serif";
+  const content = sections.filter((section) => section.text.trim());
+  const layouts = content.map((section) => ({
+    ...section,
+    lines: wrapCanvasText(context, section.text.trim(), contentWidth),
+  }));
+  const lineCount = layouts.reduce((count, section) => count + section.lines.length, 0);
+  const height = 400 + lineCount * 62 + layouts.length * 82;
+  if (height > 16000) throw new Error("This reflection is too long for one image. Shorten it and try again.");
+  canvas.height = Math.max(1000, height);
+
+  context.fillStyle = "#163b2d";
+  context.fillRect(0, 0, width, canvas.height);
+  context.fillStyle = "#e0ead9";
+  context.font = "600 27px Arial, sans-serif";
+  context.fillText("VERSE", padding, 112);
+  context.fillStyle = "#c5d5bf";
+  context.font = "24px Arial, sans-serif";
+  context.fillText(reference, padding, 166);
+  context.strokeStyle = "#5d7c61";
+  context.lineWidth = 2;
+  context.beginPath();
+  context.moveTo(padding, 205);
+  context.lineTo(width - padding, 205);
+  context.stroke();
+
+  let y = 277;
+  for (const section of layouts) {
+    context.fillStyle = "#c5d5bf";
+    context.font = "600 21px Arial, sans-serif";
+    context.fillText(section.label.toUpperCase(), padding, y);
+    y += 52;
+    context.fillStyle = "#fbf7ec";
+    context.font = "44px Georgia, serif";
+    for (const line of section.lines) {
+      context.fillText(line, padding, y);
+      y += 62;
+    }
+    y += 30;
+  }
+
+  context.strokeStyle = "#5d7c61";
+  context.beginPath();
+  context.moveTo(padding, canvas.height - 105);
+  context.lineTo(width - padding, canvas.height - 105);
+  context.stroke();
+  context.fillStyle = "#d2dfcc";
+  context.font = "20px Arial, sans-serif";
+  context.fillText("READ · REFLECT · SHARE", padding, canvas.height - 62);
+
+  const blob = await new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob((result) => {
+      if (result) resolve(result);
+      else reject(new Error("Your browser could not export the share image."));
+    }, "image/png");
+  });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `${reference.toLowerCase().replace(/[^a-z0-9]+/g, "-") || "verse"}-share.png`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function getReference(passage: Passage, verses?: Verse[]) {
@@ -86,6 +208,9 @@ function App() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [form, setForm] = useState({ reflection: "", learning: "", application: "", topic: "" });
   const [readingSettings, setReadingSettings] = useState(readReadingSettings);
+  const [notice, setNotice] = useState("");
+  const [installHint, setInstallHint] = useState("");
+  const [installPrompt, setInstallPrompt] = useState<InstallPromptEvent | null>(null);
 
   useEffect(() => {
     try {
@@ -102,6 +227,23 @@ function App() {
       setError("Your browser could not save your reading preferences.");
     }
   }, [readingSettings]);
+
+  useEffect(() => {
+    const handleInstallAvailable = (event: Event) => {
+      event.preventDefault();
+      setInstallPrompt(event as InstallPromptEvent);
+    };
+    const handleInstalled = () => {
+      setInstallPrompt(null);
+      setInstallHint("VERSE was added to your device.");
+    };
+    window.addEventListener("beforeinstallprompt", handleInstallAvailable);
+    window.addEventListener("appinstalled", handleInstalled);
+    return () => {
+      window.removeEventListener("beforeinstallprompt", handleInstallAvailable);
+      window.removeEventListener("appinstalled", handleInstalled);
+    };
+  }, []);
 
   useEffect(() => {
     if (!composerOpen) return;
@@ -121,6 +263,33 @@ function App() {
     setPage(next);
     setMobileNavOpen(false);
     setError("");
+    setNotice("");
+  };
+
+  const installApp = async () => {
+    if (!installPrompt) {
+      setInstallHint("Open your browser menu and choose Install app or Add to Home Screen.");
+      return;
+    }
+    try {
+      await installPrompt.prompt();
+      const choice = await installPrompt.userChoice;
+      setInstallPrompt(null);
+      setInstallHint(choice.outcome === "accepted" ? "VERSE was added to your device." : "");
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "The app could not be installed. Try your browser menu instead.");
+    }
+  };
+
+  const shareAsImage = async (reference: string, sections: ShareSection[]) => {
+    setError("");
+    setNotice("");
+    try {
+      await downloadShareImage(reference, sections);
+      setNotice("PNG downloaded. Share it from your device's photos or downloads.");
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "The share image could not be created.");
+    }
   };
 
   const loadPassage = async (reference: string, version = translation) => {
@@ -150,6 +319,10 @@ function App() {
       });
       setBook(resolvedBook);
       setChapter(String(resolvedChapter));
+      const today = localDateKey(new Date());
+      setData((current) => current.readingDates.includes(today)
+        ? current
+        : { ...current, readingDates: [...current.readingDates, today] });
     } catch (caught) {
       setError(caught instanceof Error ? `${caught.message} Check your connection or try another passage.` : "Something went wrong while loading Scripture.");
     } finally {
@@ -295,6 +468,7 @@ function App() {
   );
   const bookmarked = data.saved.some((item) =>
     item.reference === selectedReference || item.reference === passage.reference);
+  const readingStreak = getReadingStreak(data.readingDates);
 
   return (
     <div className="app-shell">
@@ -312,6 +486,7 @@ function App() {
           <NavButton icon={<Clock3 size={17} />} label="Growth timeline" active={page === "timeline"} onClick={() => navigate("timeline")} />
         </nav>
         <div className="sidebar-bottom">
+          <div className="streak-note"><Flame size={17} /><span><strong>{readingStreak} day streak</strong><small>{readingStreak ? "A little time in the Word, day by day." : "Open a chapter to start your streak."}</small></span></div>
           <div className="privacy-note"><span className="privacy-dot" /><span>Your reflections stay<br />on this device.</span></div>
           <span className="side-footnote">A quiet place to return to.</span>
         </div>
@@ -324,12 +499,14 @@ function App() {
           </button>
           <div className="breadcrumb"><span>VERSE</span><span className="crumb-slash">/</span><span>{pageTitle(page)}</span></div>
           <div className="topbar-right">
+            <button className="install-button" onClick={() => void installApp()}><Smartphone size={15} />Install app</button>
             <span className="date-label">{new Intl.DateTimeFormat("en", { weekday: "short", month: "short", day: "numeric" }).format(new Date())}</span>
             <span className="avatar">Y</span>
           </div>
         </header>
 
         {error && <div className="global-error" role="alert"><span>{error}</span><button onClick={() => setError("")} aria-label="Dismiss error"><X size={15} /></button></div>}
+        {(notice || installHint) && <div className="global-notice" role="status"><span>{notice || installHint}</span><button onClick={() => { setNotice(""); setInstallHint(""); }} aria-label="Dismiss message"><X size={15} /></button></div>}
 
         {page === "home" && (
           <HomePage
@@ -338,7 +515,7 @@ function App() {
             onRead={(reference) => { void loadPassage(reference); navigate("reader"); }}
             onSaveRecommendation={() => void saveRecommendation()}
             recommendationSaved={recommendation ? data.saved.some((item) => item.reference === recommendation.reference) : false}
-            savedCount={data.saved.length} journalCount={data.journal.length}
+            savedCount={data.saved.length} journalCount={data.journal.length} readingStreak={readingStreak}
           />
         )}
 
@@ -350,6 +527,15 @@ function App() {
             readingStyle={readingSettings.style} fontSize={readingSettings.fontSize}
             onReadingStyleChange={(style) => setReadingSettings((current) => ({ ...current, style }))}
             onFontSizeChange={(fontSize) => setReadingSettings((current) => ({ ...current, fontSize }))}
+            onShare={() => {
+              const verses = selectedVerses.length
+                ? passage.verses.filter((verse) => selectedVerses.includes(verse.verse))
+                : passage.verses;
+              void shareAsImage(getReference(passage, selectedVerses.length ? verses : undefined), [{
+                label: "Scripture",
+                text: verses.map((verse) => `${verse.verse}. ${verse.text}`).join(" "),
+              }]);
+            }}
             onLoad={() => {
               const max = chapterCounts[book] ?? 1;
               const nextChapter = Math.min(max, Math.max(1, Number(chapter) || 1));
@@ -390,6 +576,12 @@ function App() {
             entries={filteredJournal} total={data.journal.length} search={search} setSearch={setSearch}
             filterBook={filterBook} setFilterBook={setFilterBook} onAdd={() => openComposer()}
             onEdit={openComposer} onDelete={deleteEntry} onFavorite={toggleFavorite}
+            onShare={(entry) => void shareAsImage(entry.reference, [
+              { label: "Scripture", text: entry.passage },
+              { label: "Reflection", text: entry.reflection },
+              { label: "What I learned", text: entry.learning },
+              { label: "Carrying it forward", text: entry.application },
+            ])}
             onExport={() => exportJournal(filteredJournal)}
           />
         )}
@@ -430,7 +622,7 @@ function HomePage(props: {
   feeling: string; setFeeling: (value: string) => void; findScripture: () => void;
   recommendation: Recommendation | null; loading: boolean; onDiscover: () => void;
   onRead: (reference: string) => void; onSaveRecommendation: () => void;
-  recommendationSaved: boolean; savedCount: number; journalCount: number;
+  recommendationSaved: boolean; savedCount: number; journalCount: number; readingStreak: number;
 }) {
   const { feeling, setFeeling, findScripture, recommendation, loading, onDiscover, onRead, onSaveRecommendation } = props;
   return (
@@ -461,7 +653,7 @@ function HomePage(props: {
       )}
       <section className="below-fold-row">
         <div className="quote-note"><span className="eyebrow">A GENTLE REMINDER</span><p>There is no rush here.<br /><em>Read at your own pace.</em></p><span className="note-line" /></div>
-        <div className="your-practice"><div className="practice-title"><div><p className="eyebrow">YOUR PRACTICE</p><h3>A space that’s yours.</h3></div><Leaf size={19} /></div><div className="practice-stats"><div><strong>{props.journalCount.toString().padStart(2, "0")}</strong><span>REFLECTIONS</span></div><span className="practice-divider" /><div><strong>{props.savedCount.toString().padStart(2, "0")}</strong><span>PASSAGES KEPT</span></div></div><p>Small moments of attention add up, in their own time.</p></div>
+        <div className="your-practice"><div className="practice-title"><div><p className="eyebrow">YOUR PRACTICE</p><h3>A space that’s yours.</h3></div><Leaf size={19} /></div><div className="practice-stats"><div><strong>{props.readingStreak.toString().padStart(2, "0")}</strong><span>DAY STREAK</span></div><span className="practice-divider" /><div><strong>{props.journalCount.toString().padStart(2, "0")}</strong><span>REFLECTIONS</span></div><span className="practice-divider" /><div><strong>{props.savedCount.toString().padStart(2, "0")}</strong><span>PASSAGES KEPT</span></div></div><p>Small moments of attention add up, in their own time.</p></div>
       </section>
     </div>
   );
@@ -473,16 +665,18 @@ function ReaderPage(props: {
   loading: boolean; selectedVerses: number[]; setSelectedVerses: (verses: number[]) => void;
   readingStyle: ReadingStyle; fontSize: number;
   onReadingStyleChange: (style: ReadingStyle) => void; onFontSizeChange: (fontSize: number) => void;
+  onShare: () => void;
   onLoad: () => void; onNavigateChapter: (delta: number) => void; onSave: () => void;
   bookmarked: boolean; onJournal: () => void;
 }) {
-  const { passage, book, setBook, chapter, setChapter, translation, setTranslation, loading, selectedVerses, setSelectedVerses, readingStyle, fontSize, onReadingStyleChange, onFontSizeChange, onLoad, onNavigateChapter, onSave, bookmarked, onJournal } = props;
+  const { passage, book, setBook, chapter, setChapter, translation, setTranslation, loading, selectedVerses, setSelectedVerses, readingStyle, fontSize, onReadingStyleChange, onFontSizeChange, onShare, onLoad, onNavigateChapter, onSave, bookmarked, onJournal } = props;
   const [rsvpActive, setRsvpActive] = useState(false);
   const [rsvpPlaying, setRsvpPlaying] = useState(false);
   const [rsvpSpeed, setRsvpSpeed] = useState(240);
   const [rsvpWordIndex, setRsvpWordIndex] = useState(0);
   const [audioPlaying, setAudioPlaying] = useState(false);
   const [audioError, setAudioError] = useState("");
+  const audioSessionRef = useRef(0);
   const toggleVerse = (number: number) => setSelectedVerses(selectedVerses.includes(number) ? selectedVerses.filter((item) => item !== number) : [...selectedVerses, number].sort((a, b) => a - b));
   const ot = (testamentBooks["Old Testament"] as readonly string[]).includes(book);
   const rsvpWords = passage.verses.flatMap((verse) => verse.text.trim().split(/\s+/));
@@ -497,17 +691,45 @@ function ReaderPage(props: {
   }, [rsvpActive, rsvpPlaying, rsvpSpeed, rsvpWordIndex, rsvpWords.length]);
 
   useEffect(() => {
+    audioSessionRef.current += 1;
+    window.speechSynthesis?.cancel();
     setAudioPlaying(false);
     setAudioError("");
     setRsvpActive(false);
     setRsvpPlaying(false);
     setRsvpWordIndex(0);
-    return () => window.speechSynthesis?.cancel();
+    return () => {
+      audioSessionRef.current += 1;
+      window.speechSynthesis?.cancel();
+    };
   }, [passage]);
 
+  const speakVerse = (index: number, session: number) => {
+    if (session !== audioSessionRef.current) return;
+    const verse = passage.verses[index];
+    if (!verse) {
+      setAudioPlaying(false);
+      return;
+    }
+    const utterance = new SpeechSynthesisUtterance(`${verse.verse}. ${verse.text}`);
+    utterance.lang = "en";
+    utterance.onstart = () => {
+      if (session === audioSessionRef.current) setAudioPlaying(true);
+    };
+    utterance.onend = () => {
+      if (session === audioSessionRef.current) speakVerse(index + 1, session);
+    };
+    utterance.onerror = (event) => {
+      if (session !== audioSessionRef.current || event.error === "interrupted" || event.error === "canceled") return;
+      setAudioPlaying(false);
+      setAudioError("Audio playback failed. Check your device volume and speech settings, then try again.");
+    };
+    window.speechSynthesis.speak(utterance);
+  };
+
   const toggleAudio = () => {
-    if (!("speechSynthesis" in window)) {
-      setAudioError("Audio reading is not available in this browser.");
+    if (!("speechSynthesis" in window) || typeof SpeechSynthesisUtterance === "undefined") {
+      setAudioError("Audio reading is not supported in this browser. Try a current version of Chrome, Safari, or Edge.");
       return;
     }
     setAudioError("");
@@ -521,20 +743,9 @@ function ReaderPage(props: {
       setAudioPlaying(true);
       return;
     }
-    const utterance = new SpeechSynthesisUtterance(
-      passage.verses.map((verse) => `${verse.verse}. ${verse.text}`).join(" "),
-    );
-    utterance.lang = "en";
-    utterance.onend = () => setAudioPlaying(false);
-    utterance.onerror = (event) => {
-      setAudioPlaying(false);
-      if (event.error !== "interrupted" && event.error !== "canceled") {
-        setAudioError("Audio reading stopped. Check your browser's speech settings and try again.");
-      }
-    };
-    window.speechSynthesis.cancel();
-    window.speechSynthesis.speak(utterance);
+    const session = ++audioSessionRef.current;
     setAudioPlaying(true);
+    speakVerse(0, session);
   };
 
   const renderVerseText = (text: string) => text.split(/(\s+)/).map((part, index) => {
@@ -570,12 +781,12 @@ function ReaderPage(props: {
       </div>
       <div className="reading-tools" aria-label="Reading preferences">
         <label className="reading-style-control"><span>READING STYLE</span><select value={readingStyle} onChange={(event) => { const style = event.target.value; onReadingStyleChange(style === "bionic" || style === "beeline" ? style : "standard"); }}><option value="standard">Standard</option><option value="bionic">Bionic-style bolding</option><option value="beeline">BeeLine-style color</option></select></label>
-        <label className="font-size-control"><span>TEXT SIZE <strong>{fontSize}px</strong></span><input aria-label="Scripture text size" type="range" min="18" max="26" step="1" value={fontSize} onChange={(event) => onFontSizeChange(Number(event.target.value))} /></label>
+        <label className="font-size-control"><span>TEXT SIZE <strong>{fontSize}px</strong></span><input aria-label="Scripture text size" type="range" min="18" max="32" step="1" value={fontSize} onChange={(event) => onFontSizeChange(Number(event.target.value))} /></label>
         <button className={`tool-button ${rsvpActive ? "tool-selected" : ""}`} aria-pressed={rsvpActive} onClick={() => { setRsvpActive(!rsvpActive); setRsvpPlaying(!rsvpActive); setRsvpWordIndex(0); }} disabled={loading}><Play size={15} />{rsvpActive ? "Exit RSVP" : "Read one word at a time"}</button>
-        <button className="tool-button" onClick={toggleAudio} disabled={loading}><Volume2 size={16} />{audioPlaying ? "Pause audio" : window.speechSynthesis?.paused ? "Resume audio" : "Listen to chapter"}</button>
+        <button className="tool-button" onClick={toggleAudio} aria-pressed={audioPlaying} disabled={loading}><Volume2 size={16} />{audioPlaying ? "Pause audio" : window.speechSynthesis?.paused ? "Resume audio" : "Listen to chapter"}</button>
       </div>
-      {audioError && <p className="reader-audio-error" role="status">{audioError}</p>}
-      <div className="reader-toolbar"><span>{ot ? "OLD TESTAMENT" : "NEW TESTAMENT"} <span className="meta-divider">·</span> {passage.translation}</span><div><button className={`tool-button ${bookmarked ? "tool-selected" : ""}`} onClick={onSave}><Bookmark size={15} />{bookmarked ? "Saved" : "Save chapter"}</button><button className="tool-button" onClick={onJournal}><Plus size={15} />Reflect</button></div></div>
+      {(audioError || audioPlaying) && <p className={`reader-audio-status ${audioError ? "reader-audio-error" : ""}`} role="status">{audioError || "Reading this chapter aloud…"}</p>}
+      <div className="reader-toolbar"><span>{ot ? "OLD TESTAMENT" : "NEW TESTAMENT"} <span className="meta-divider">·</span> {passage.translation}</span><div><button className={`tool-button ${bookmarked ? "tool-selected" : ""}`} onClick={onSave}><Bookmark size={15} />{bookmarked ? "Saved" : "Save chapter"}</button><button className="tool-button" onClick={onJournal}><Plus size={15} />Reflect</button><button className="tool-button" onClick={onShare} disabled={loading}><Share2 size={15} />{selectedVerses.length ? "Share selection" : "Share chapter"}</button></div></div>
       <article className="scripture-paper">
         <div className="scripture-title"><p className="eyebrow">THE HOLY BIBLE <span className="meta-divider">·</span> {passage.translation}</p><h2>{passage.book} <span>{passage.chapter}</span></h2><div className="title-rule" /></div>
         {loading ? <div className="loading-state"><span className="loading-dot" />Opening the text...</div> : (
@@ -602,21 +813,22 @@ function ReaderPage(props: {
   );
 }
 
-function JournalPage({ entries, total, search, setSearch, filterBook, setFilterBook, onAdd, onEdit, onDelete, onFavorite, onExport }: {
+function JournalPage({ entries, total, search, setSearch, filterBook, setFilterBook, onAdd, onEdit, onDelete, onFavorite, onShare, onExport }: {
   entries: JournalEntry[]; total: number; search: string; setSearch: (value: string) => void; filterBook: string;
   setFilterBook: (value: string) => void; onAdd: () => void; onEdit: (entry: JournalEntry) => void;
-  onDelete: (id: string) => void; onFavorite: (id: string) => void; onExport: () => void;
+  onDelete: (id: string) => void; onFavorite: (id: string) => void;
+  onShare: (entry: JournalEntry) => void; onExport: () => void;
 }) {
   return <div className="page-content collection-page">
     <div className="collection-intro"><div><p className="eyebrow">PRIVATE, JUST FOR YOU</p><h1>My journal</h1><p>A place to notice what stays with you.</p></div><button className="button button-dark" onClick={onAdd}><Plus size={15} />New reflection</button></div>
     <div className="collection-tools"><div className="search-field"><Search size={16} /><input placeholder="Search your reflections..." value={search} onChange={(event) => setSearch(event.target.value)} /></div><div className="filter-field"><select value={filterBook} onChange={(event) => setFilterBook(event.target.value)}><option>All books</option>{books.map((item) => <option key={item}>{item}</option>)}</select><ChevronDown size={14} /></div><button className="quiet-button" onClick={onExport} disabled={!entries.length}><ArrowDown size={15} />Print / PDF</button></div>
     <div className="list-meta">{entries.length} {entries.length === 1 ? "reflection" : "reflections"}{total !== entries.length ? ` · ${total} total` : ""}<span>NEWEST FIRST</span></div>
-    {entries.length ? <div className="journal-list">{entries.map((entry) => <JournalCard key={entry.id} entry={entry} onEdit={onEdit} onDelete={onDelete} onFavorite={onFavorite} />)}</div> : <EmptyState icon={<Leaf size={20} />} title={total ? "No reflections found" : "Your page is still blank"} message={total ? "Try a different search or book filter." : "When a passage speaks to you, take a moment to write it down."} action={total ? undefined : onAdd} actionLabel="Write your first reflection" />}
+    {entries.length ? <div className="journal-list">{entries.map((entry) => <JournalCard key={entry.id} entry={entry} onEdit={onEdit} onDelete={onDelete} onFavorite={onFavorite} onShare={onShare} />)}</div> : <EmptyState icon={<Leaf size={20} />} title={total ? "No reflections found" : "Your page is still blank"} message={total ? "Try a different search or book filter." : "When a passage speaks to you, take a moment to write it down."} action={total ? undefined : onAdd} actionLabel="Write your first reflection" />}
   </div>;
 }
 
-function JournalCard({ entry, onEdit, onDelete, onFavorite }: { entry: JournalEntry; onEdit: (entry: JournalEntry) => void; onDelete: (id: string) => void; onFavorite: (id: string) => void }) {
-  return <article className="journal-card"><div className="journal-card-top"><div><p className="journal-date">{new Intl.DateTimeFormat("en", { month: "long", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" }).format(new Date(entry.createdAt))}</p><h2>{entry.reference}</h2></div><button className={`icon-button favorite-button ${entry.favorite ? "is-favorite" : ""}`} onClick={() => onFavorite(entry.id)} aria-label={entry.favorite ? "Remove favorite" : "Favorite reflection"}><Heart size={17} fill={entry.favorite ? "currentColor" : "none"} /></button></div><blockquote>{entry.passage}</blockquote>{entry.reflection && <ReflectionSection title="MY REFLECTION" text={entry.reflection} />}{entry.learning && <ReflectionSection title="WHAT I LEARNED" text={entry.learning} />}{entry.application && <ReflectionSection title="CARRYING IT FORWARD" text={entry.application} />}{entry.topic && <span className="topic-tag">{entry.topic}</span>}<div className="journal-card-actions"><button onClick={() => onEdit(entry)}>Edit reflection</button><button onClick={() => onDelete(entry.id)}>Delete</button></div></article>;
+function JournalCard({ entry, onEdit, onDelete, onFavorite, onShare }: { entry: JournalEntry; onEdit: (entry: JournalEntry) => void; onDelete: (id: string) => void; onFavorite: (id: string) => void; onShare: (entry: JournalEntry) => void }) {
+  return <article className="journal-card"><div className="journal-card-top"><div><p className="journal-date">{new Intl.DateTimeFormat("en", { month: "long", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" }).format(new Date(entry.createdAt))}</p><h2>{entry.reference}</h2></div><button className={`icon-button favorite-button ${entry.favorite ? "is-favorite" : ""}`} onClick={() => onFavorite(entry.id)} aria-label={entry.favorite ? "Remove favorite" : "Favorite reflection"}><Heart size={17} fill={entry.favorite ? "currentColor" : "none"} /></button></div><blockquote>{entry.passage}</blockquote>{entry.reflection && <ReflectionSection title="MY REFLECTION" text={entry.reflection} />}{entry.learning && <ReflectionSection title="WHAT I LEARNED" text={entry.learning} />}{entry.application && <ReflectionSection title="CARRYING IT FORWARD" text={entry.application} />}{entry.topic && <span className="topic-tag">{entry.topic}</span>}<div className="journal-card-actions"><button onClick={() => onShare(entry)}><Download size={15} />Share image</button><button onClick={() => onEdit(entry)}>Edit reflection</button><button onClick={() => onDelete(entry.id)}>Delete</button></div></article>;
 }
 
 function ReflectionSection({ title, text }: { title: string; text: string }) {
